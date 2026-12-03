@@ -17,8 +17,10 @@
 //   M(x)  = p0 + m·d + σ·g2·(e^u − 1 − u)               d = max(x − start, 0)
 //   ∫₀ˣ M = p0·x + m·d²/2 + σ·g3·(e^u − 1 − u − u²/2)   u = k·d, g3 = g2/k
 //
-// σ = −1 (concave) when g2 < 0. A fresh market stores [P0, P0·k, P0, k] with
-// start 0 (pristine P0·e^{k·x}): its fill takes the closed-form inverse (a
+// σ = −1 (concave) when g2 < 0. A fresh wSOL market stores [P0, P0·k, P0, k];
+// a fresh market on any other collateral stores the pure form [P0, 0, P0, k]
+// with P0 = p0_from_raise(R) (risepro-program #43). Both start at 0 (pristine
+// P0·e^{k·x}): its fill takes the closed-form inverse (a
 // fixed-point ln, two Newton steps on the exact area); a refitted curve fills by
 // Newton from above. Both back off by a dust margin checked on the exact area.
 // Below the ramp's end the band / ramp leg runs the overlay's exact search,
@@ -46,7 +48,12 @@ import {
   MBPS_DENOMINATOR,
 } from "./math";
 import { RiseProMarketAccount } from "./deserialize";
-import { CURVE_KIND_LAUNCH_EXP, LAUNCH_PHASE, MARKET_KIND_LAUNCH } from "./constants";
+import {
+  CURVE_KIND_LAUNCH_EXP,
+  LAUNCH_CURVE_K_Q96,
+  LAUNCH_PHASE,
+  MARKET_KIND_LAUNCH,
+} from "./constants";
 
 const Q64 = 1n << 64n;
 const LIMIT_U128 = 1n << 128n;
@@ -284,6 +291,41 @@ export class LaunchCurve {
 export const isLaunchMarket = (m: RiseProMarketAccount): boolean =>
   m.marketKind === MARKET_KIND_LAUNCH;
 
+/** `P0` (Q64.64, raw collateral per raw token) whose x10 curve over the sale
+ *  cap raises `r` (raw collateral): `area = 9·P0/k`, so
+ *  `P0 = r·K_Q96 / (9·2^32)`, floored (mod.rs `LaunchCurve::p0_from_raise`).
+ *  A launch market on a non-wSOL collateral is created with this P0, `r` being
+ *  its CollateralConfig `launchRaiseRaw[tier - 1]`. */
+export function launchP0FromRaise(r: bigint): bigint {
+  if (r < 0n || r > U64_MAX) throw new CurveMathError("MathOverflow");
+  const p0 = (r * LAUNCH_CURVE_K_Q96) / (9n << 32n);
+  if (p0 <= 0n) throw new CurveMathError("InvalidCurveParams");
+  return p0;
+}
+
+/** The pure form `[P0, 0, P0, k]` of P0·e^{k·x} (mod.rs
+ *  `LaunchCurve::pure_params`): the `char_params` of a fresh launch market on a
+ *  non-wSOL collateral. wSOL markets keep `[P0, P0·k, P0, k]`. */
+export function launchPureParams(p0: bigint, k: bigint = LAUNCH_CURVE_K_Q96): [bigint, bigint, bigint, bigint] {
+  return [p0, 0n, p0, k];
+}
+
+/** The raise `R` (raw collateral) of a launch market: `launchRaiseRaw` when
+ *  recorded, otherwise the ceiling of the launch curve's area at the sale cap
+ *  (exact on a pristine curve; on a refitted curve it is what the current
+ *  curve prices the whole sale at). null on a classic market or an unreadable
+ *  curve. Mirrors rise-jupiter-amm-sdk `RiseMarket::launch_raise`. */
+export function launchRaise(m: RiseProMarketAccount): bigint | null {
+  if (!isLaunchMarket(m) || m.curveKind !== CURVE_KIND_LAUNCH_EXP) return null;
+  if (m.launchRaiseRaw) return m.launchRaiseRaw;
+  try {
+    const raised = ceilQ64(LaunchCurve.of(m).c.area(m.saleCap));
+    return raised <= U64_MAX ? raised : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The market's effective curve (`Market::quotable()`): floor band, ramp, then
  *  the launch curve, all from the market's current fields. */
 export function launchOverlay(m: RiseProMarketAccount): Overlay<Characteristic> {
@@ -341,12 +383,16 @@ function requireBonding(m: RiseProMarketAccount): void {
 }
 
 /** Quote an exact-cash-in `launch_buy` — launch_buy.rs mirror, including the
- *  partial fill at the sale cap. `vaultBalance` (the market vault's SPL
- *  balance) is not needed by the buy maths; kept for signature compatibility. */
+ *  partial fill at the sale cap and Law 1: after the transfers the vault
+ *  (`vaultBalance`, its SPL balance, plus this buy's cash less the creator and
+ *  team legs) must cover `ceil(floor · supply_after)`, or the program reverts
+ *  with LawOneViolated (assert_floor_backed). Such a buy throws
+ *  `CurveMathError("LawOneViolated")` here instead of quoting a transaction
+ *  that cannot land. */
 export function quoteLaunchBuy(
   m: RiseProMarketAccount,
   cashIn: bigint,
-  _vaultBalance?: bigint,
+  vaultBalance: bigint,
 ): LaunchBuyQuote {
   requireBonding(m);
   const S = m.tokenSupply;
@@ -380,7 +426,12 @@ export function quoteLaunchBuy(
   }
   if (t <= 0n) throw new CurveMathError("DustOutput");
 
+  // launch_buy.rs step 4: the floor leg stays in the vault with the net.
   const soldAfter = S + t;
+  const toVault = cashUsed - fee.creator - fee.team;
+  if (vaultBalance + toVault < ceilMulQ64(m.floorPrice, soldAfter)) {
+    throw new CurveMathError("LawOneViolated");
+  }
   return {
     fee,
     net,
