@@ -1,9 +1,14 @@
 // The user-facing Rise Pro instruction builders — ported verbatim from
 // the backend (account orders proven by devnet simulation). Each returns
 // { ix, ixs, pdas }: use `ixs` (it carries the WSOL wrap/unwrap legs when the
-// collateral is native SOL).
+// collateral is native SOL, and on buy / sell / launch_buy / launch_sell the
+// idempotent creation of the receiving account, which the program no longer
+// creates). Launch builders take the market's collateral like the others.
 import { PublicKey } from "@solana/web3.js";
-import { TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, ASSOCIATED_TOKEN_PROGRAM_ID, NATIVE_MINT } from "@solana/spl-token";
+import {
+  TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, ASSOCIATED_TOKEN_PROGRAM_ID, NATIVE_MINT,
+  createAssociatedTokenAccountIdempotentInstruction,
+} from "@solana/spl-token";
 import { SystemProgram } from "@solana/web3.js";
 import BN from "bn.js";
 import { DISC } from "../constants";
@@ -49,7 +54,11 @@ export function buildBuy(
   );
   return {
     ix,
-    ixs: [...wrapNativeIxs(buyer, mintMain, cashIn, tokenProgramMain), ix],
+    ixs: [
+      createAssociatedTokenAccountIdempotentInstruction(buyer, buyerToken, buyer, mintToken, TOKEN_2022_PROGRAM_ID),
+      ...wrapNativeIxs(buyer, mintMain, cashIn, tokenProgramMain),
+      ix,
+    ],
     pdas: { buyerCash: buyerCash.toBase58(), buyerToken: buyerToken.toBase58() },
   };
 }
@@ -87,7 +96,11 @@ export function buildSell(
   );
   return {
     ix,
-    ixs: [ix, ...unwrapNativeIxs(seller, mintMain, tokenProgramMain)],
+    ixs: [
+      createAssociatedTokenAccountIdempotentInstruction(seller, sellerCash, seller, mintMain, tokenProgramMain),
+      ix,
+      ...unwrapNativeIxs(seller, mintMain, tokenProgramMain),
+    ],
     pdas: { sellerCash: sellerCash.toBase58(), sellerToken: sellerToken.toBase58() },
   };
 }
@@ -320,20 +333,28 @@ export function buildClaimCreatorFees(
 }
 
 // ---------------------------------------------------------------------------
-// Launch markets (market_kind = 1) — SOL-only, tokens come out of / go back to
-// the market inventory (the collateral_vault slot), no reflection vault.
+// Launch markets (market_kind = 1) — on any listed collateral since
+// risepro-program #43 (wSOL, USDC, ...): pass the market's `mintMain` and its
+// token program (`tokenProgramMain`); both default to wSOL / SPL Token. Tokens
+// come out of / go back to the market inventory (the collateral_vault slot),
+// no reflection vault. Account order is the same for every collateral.
 // ---------------------------------------------------------------------------
 
-/** `launch_buy`: wrap → buy → unwrap. The unwrap also refunds the unused part
- *  of `cashIn` when the buy fills the sale cap (partial fill). */
+/** `launch_buy`: create the token ATA → fund the collateral account (wSOL:
+ *  wrap; any other collateral: create the ATA idempotently, the buyer already
+ *  holds the cash) → buy → unwrap (wSOL only; it also refunds the unused part
+ *  of `cashIn` when the buy fills the sale cap). On another collateral the
+ *  unused part simply stays in the buyer's ATA. */
 export function buildLaunchBuy(
   buyer: PublicKey,
   market: PublicKey,
   mintToken: PublicKey,
   cashIn: BN | number | string,
   minTokenOut: BN | number | string,
+  mintMain: PublicKey = NATIVE_MINT,
+  tokenProgramMain: PublicKey = TOKEN_PROGRAM_ID,
 ) {
-  const buyerCash = cashAta(NATIVE_MINT, buyer, TOKEN_PROGRAM_ID);
+  const buyerCash = cashAta(mintMain, buyer, tokenProgramMain);
   const buyerToken = tokenAta(mintToken, buyer);
   const ix = ixOf(
     [
@@ -342,12 +363,12 @@ export function buildLaunchBuy(
       RW(vaultPda(market)),
       RW(collateralVaultPda(market)), // inventory
       RW(creatorClaimPda(market)),
-      RW(teamVaultPda(NATIVE_MINT)),
-      RO(NATIVE_MINT),
+      RW(teamVaultPda(mintMain)),
+      RO(mintMain),
       RO(mintToken),
       RW(buyerCash),
       RW(buyerToken),
-      RO(TOKEN_PROGRAM_ID),
+      RO(tokenProgramMain),
       RO(TOKEN_2022_PROGRAM_ID),
       RO(ASSOCIATED_TOKEN_PROGRAM_ID),
       RO(SystemProgram.programId),
@@ -355,26 +376,34 @@ export function buildLaunchBuy(
     ],
     Buffer.concat([DISC.launch_buy, u64le(cashIn), u64le(minTokenOut)]),
   );
+  const isWsol = mintMain.equals(NATIVE_MINT);
   return {
     ix,
     ixs: [
-      ...wrapNativeIxs(buyer, NATIVE_MINT, cashIn, TOKEN_PROGRAM_ID),
+      createAssociatedTokenAccountIdempotentInstruction(buyer, buyerToken, buyer, mintToken, TOKEN_2022_PROGRAM_ID),
+      ...(isWsol
+        ? wrapNativeIxs(buyer, mintMain, cashIn, tokenProgramMain)
+        : [createAssociatedTokenAccountIdempotentInstruction(buyer, buyerCash, buyer, mintMain, tokenProgramMain)]),
       ix,
-      ...unwrapNativeIxs(buyer, NATIVE_MINT, TOKEN_PROGRAM_ID),
+      ...unwrapNativeIxs(buyer, mintMain, tokenProgramMain),
     ],
     pdas: { buyerCash: buyerCash.toBase58(), buyerToken: buyerToken.toBase58() },
   };
 }
 
-/** `launch_sell`: sell → unwrap (the program creates the WSOL ATA if needed). */
+/** `launch_sell`: create the collateral ATA (idempotent; the program no longer
+ *  creates it) → sell → unwrap (wSOL only). `k_hint` is sent as None (the
+ *  program solves any floor-band refit itself). */
 export function buildLaunchSell(
   seller: PublicKey,
   market: PublicKey,
   mintToken: PublicKey,
   tokenIn: BN | number | string,
   minCashOut: BN | number | string,
+  mintMain: PublicKey = NATIVE_MINT,
+  tokenProgramMain: PublicKey = TOKEN_PROGRAM_ID,
 ) {
-  const sellerCash = cashAta(NATIVE_MINT, seller, TOKEN_PROGRAM_ID);
+  const sellerCash = cashAta(mintMain, seller, tokenProgramMain);
   const sellerToken = tokenAta(mintToken, seller);
   const ix = ixOf(
     [
@@ -383,22 +412,27 @@ export function buildLaunchSell(
       RW(vaultPda(market)),
       RW(collateralVaultPda(market)), // inventory
       RW(creatorClaimPda(market)),
-      RW(teamVaultPda(NATIVE_MINT)),
-      RO(NATIVE_MINT),
+      RW(teamVaultPda(mintMain)),
+      RO(mintMain),
       RO(mintToken),
       RW(sellerCash),
       RW(sellerToken),
-      RO(TOKEN_PROGRAM_ID),
+      RO(tokenProgramMain),
       RO(TOKEN_2022_PROGRAM_ID),
       RO(ASSOCIATED_TOKEN_PROGRAM_ID),
       RO(SystemProgram.programId),
       ...eventCpi(),
     ],
-    Buffer.concat([DISC.launch_sell, u64le(tokenIn), u64le(minCashOut)]),
+    // k_hint: Option<u128> = None.
+    Buffer.concat([DISC.launch_sell, u64le(tokenIn), u64le(minCashOut), Buffer.from([0])]),
   );
   return {
     ix,
-    ixs: [ix, ...unwrapNativeIxs(seller, NATIVE_MINT, TOKEN_PROGRAM_ID)],
+    ixs: [
+      createAssociatedTokenAccountIdempotentInstruction(seller, sellerCash, seller, mintMain, tokenProgramMain),
+      ix,
+      ...unwrapNativeIxs(seller, mintMain, tokenProgramMain),
+    ],
     pdas: { sellerCash: sellerCash.toBase58(), sellerToken: sellerToken.toBase58() },
   };
 }

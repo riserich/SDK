@@ -18,14 +18,17 @@ import {
   V2_COMPUTE_UNIT_PRICE,
   LAUNCH_PHASE,
 } from "./constants";
-import { marketPda, positionPda, vaultPda, launchPoolPda, PDA_V2 } from "./pda";
+import { marketPda, positionPda, vaultPda, launchPoolPda, collateralConfigPda, PDA_V2 } from "./pda";
 import {
   decodeRiseProMarket,
   decodeRiseProPosition,
+  decodeRiseProCollateralConfig,
   RiseProMarketAccount,
   RiseProPositionAccount,
+  RiseProCollateralConfigAccount,
 } from "./deserialize";
 import { quoteBuy, quoteSell, spotPrice, spotPriceNumber } from "./quote";
+import { TOKEN_2022_PROGRAM_ID } from "@solana/spl-token";
 import { isLaunchMarket } from "./launch";
 import {
   buildBuy,
@@ -46,8 +49,10 @@ export * from "./pda";
 export * from "./deserialize";
 export * from "./math";
 export * from "./launch";
+export * from "./raydium";
 export {
   QuotableMarket,
+  collateralDecimalsOf,
   curveStateFromMarket,
   spotPrice,
   spotPriceNumber,
@@ -75,7 +80,44 @@ export interface MarketV2 extends RiseProMarketAccount {
   /** Launch markets only: SPL balance of the market vault (raw lamports),
    *  needed by launch quotes. Undefined on classic curve markets. */
   vaultBalance?: bigint;
+  /** Decimals of the collateral (`mintMain`). Equal to `tokenDecimals` on
+   *  classic markets; launch tokens always have 9 decimals, so a USDC launch
+   *  market has 6 here and 9 in `tokenDecimals`. */
+  collateralDecimals: number;
+  /** The collateral is a Token-2022 mint whose Pausable extension is paused
+   *  (e.g. a tokenized stock during a corporate action): every transfer
+   *  reverts, so quotes throw `CollateralPaused`. Always false on SPL Token. */
+  collateralPaused: boolean;
   version: 2;
+}
+
+/** A collateral's CollateralConfig plus the launch tiers it offers. */
+export interface CollateralConfigV2 extends RiseProCollateralConfigAccount {
+  address: PublicKey;
+  /** Launch tiers (`LAUNCH_TIER`) a launch market can be created on with this
+   *  collateral: those whose raise is set (`launchRaiseRaw[tier - 1] > 0`).
+   *  Empty on wSOL, whose tiers 0 / 1 / 2 are program constants. */
+  launchTiers: number[];
+}
+
+/** Token-2022 `ExtensionType::Pausable`. */
+const EXT_PAUSABLE = 26;
+
+/** True when `data` is a Token-2022 mint whose Pausable extension reads
+ *  paused (account type byte 165 = Mint, TLV entries from 166). Any other
+ *  account, or a mint without the extension, reads as not paused. */
+export function mintPaused(data: Buffer): boolean {
+  if (data.length <= 166 || data[165] !== 1) return false;
+  let o = 166;
+  while (o + 4 <= data.length) {
+    const ty = data.readUInt16LE(o);
+    const len = data.readUInt16LE(o + 2);
+    const v = o + 4;
+    if (ty === 0 || v + len > data.length) return false;
+    if (ty === EXT_PAUSABLE) return len >= 33 && data[v + 32] !== 0;
+    o = v + len;
+  }
+  return false;
 }
 
 type Amount = bigint | number | string;
@@ -97,7 +139,9 @@ export class RiseProSDK {
 
   /** Resolve + decode a market from its mint OR its market address.
    *  One getAccountInfo when given the market address; two when given a mint
-   *  that is not a market (PDA derivation is free). */
+   *  that is not a market (PDA derivation is free). Launch markets and
+   *  Token-2022 collaterals add one getMultipleAccountsInfo (collateral mint,
+   *  plus the vault on a launch market). */
   async getMarket(mintOrMarket: PublicKey): Promise<MarketV2> {
     // Try as market address first.
     let address = mintOrMarket;
@@ -110,22 +154,48 @@ export class RiseProSDK {
       decoded = info ? decodeRiseProMarket(info.data) : null;
     }
     if (!decoded) throw new Error(`RiseProSDK: no v2 market found for ${mintOrMarket.toBase58()}`);
-    // Launch markets back the floor with the vault's SPL balance (one extra
-    // read). The vault is closed at graduation, so a missing vault reads as 0.
+    // Launch markets back the floor with the vault's SPL balance; the
+    // collateral mint gives its decimals (a launch token has 9 whatever the
+    // collateral) and, on Token-2022, the Pausable state. Both in one extra
+    // read; a classic SPL Token market needs neither (decimals are equal, no
+    // pause). The vault is closed at graduation, so a missing vault reads as 0.
+    const launch = isLaunchMarket(decoded);
+    const mintMainPk = new PublicKey(decoded.mintMain);
+    const tokenProgramMainPk = new PublicKey(decoded.tokenProgramMain);
+    const is2022 = tokenProgramMainPk.equals(TOKEN_2022_PROGRAM_ID);
     let vaultBalance: bigint | undefined;
-    if (isLaunchMarket(decoded)) {
-      const vault = await this.connection.getAccountInfo(vaultPda(address));
-      vaultBalance = vault ? vault.data.readBigUInt64LE(64) : 0n;
+    let collateralDecimals = decoded.tokenDecimals;
+    let collateralPaused = false;
+    if (launch || is2022) {
+      const keys = launch ? [mintMainPk, vaultPda(address)] : [mintMainPk];
+      const [mint, vault] = await this.connection.getMultipleAccountsInfo(keys);
+      if (!mint) throw new Error(`RiseProSDK: collateral mint ${decoded.mintMain} not found`);
+      collateralDecimals = mint.data[44];
+      collateralPaused = is2022 && mintPaused(mint.data);
+      if (launch) vaultBalance = vault ? vault.data.readBigUInt64LE(64) : 0n;
     }
     return {
       ...decoded,
       address,
       mintTokenPk: new PublicKey(decoded.mintToken),
-      mintMainPk: new PublicKey(decoded.mintMain),
-      tokenProgramMainPk: new PublicKey(decoded.tokenProgramMain),
+      mintMainPk,
+      tokenProgramMainPk,
       vaultBalance,
+      collateralDecimals,
+      collateralPaused,
       version: 2,
     };
+  }
+
+  /** The CollateralConfig of a collateral mint (decimals, min trade, launch
+   *  raises), or null when the mint is not listed. */
+  async getCollateralConfig(mintMain: PublicKey): Promise<CollateralConfigV2 | null> {
+    const address = collateralConfigPda(mintMain);
+    const info = await this.connection.getAccountInfo(address);
+    const decoded = info ? decodeRiseProCollateralConfig(info.data) : null;
+    if (!decoded) return null;
+    const launchTiers = decoded.launchRaiseRaw.flatMap((r, i) => (r > 0n ? [i + 1] : []));
+    return { ...decoded, address, launchTiers };
   }
 
   /** Lending/leverage position; zeros when the account does not exist. */
@@ -149,8 +219,10 @@ export class RiseProSDK {
   spotPrice(market: MarketV2): bigint {
     return spotPrice(market);
   }
+  /** Spot price as a float, whole collateral units per whole token (e.g. USDC
+   *  per token on a USDC launch market). */
   spotPriceNumber(market: MarketV2): number {
-    return spotPriceNumber(market);
+    return spotPriceNumber(market, market.collateralDecimals);
   }
 
   private async compile(
@@ -199,6 +271,7 @@ export class RiseProSDK {
       const { ixs } = buildLaunchBuy(
         wallet, market.address, market.mintTokenPk,
         toBig(cashIn).toString(), toBig(minTokenOut).toString(),
+        market.mintMainPk, market.tokenProgramMainPk,
       );
       return this.compile(wallet, ixs);
     }
@@ -220,6 +293,7 @@ export class RiseProSDK {
       const { ixs } = buildLaunchSell(
         wallet, market.address, market.mintTokenPk,
         toBig(tokenIn).toString(), toBig(minCashOut).toString(),
+        market.mintMainPk, market.tokenProgramMainPk,
       );
       return this.compile(wallet, ixs);
     }

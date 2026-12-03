@@ -64,12 +64,12 @@ const sdk = new RiseProSDK({ rpcUrl: "https://api.mainnet-beta.solana.com" });
 
 // Accepts the token mint or the market address.
 const market = await sdk.getMarket(new PublicKey("TokenMint...rise"));
-console.log("spot:", sdk.spotPriceNumber(market)); // collateral per token
+console.log("spot:", sdk.spotPriceNumber(market)); // whole collateral units per whole token (e.g. USDC per token)
 ```
 
 ### Quote (no RPC call)
 
-All v2 amounts are **raw `bigint`** (smallest units). A v2 token has the **same decimals as its collateral** (USDC 6, SOL 9, …).
+All v2 amounts are **raw `bigint`** (smallest units). A classic v2 token has the **same decimals as its collateral** (USDC 6, SOL 9, …). A launch token always has **9 decimals**, whatever its collateral, so on a USDC launch market cash amounts have 6 decimals and token amounts 9. `getMarket` reads the collateral's decimals into `market.collateralDecimals`, and `spotPriceNumber` scales by it.
 
 Collaterals can be SPL Token or Token-2022 mints (e.g. tokenized stocks). `getMarket` reads the collateral's token program from the market account (`market.tokenProgramMainPk`) and every builder uses it, so nothing changes on the caller's side.
 
@@ -99,15 +99,28 @@ SOL markets are handled automatically (wrap on buy, unwrap on sell).
 
 ### Launch markets
 
-Launch markets (`market.marketKind === 1`) are fixed-supply SOL tokens. They sell on an exponential curve up to `market.saleCap`, then graduate to a Raydium CPMM pool. The same calls work on them: `quoteBuy`, `quoteSell`, `spotPrice`, `buildBuyTransaction` and `buildSellTransaction` switch to the `launch_buy` / `launch_sell` instructions on their own.
+Launch markets (`market.marketKind === 1`) are fixed-supply tokens (9 decimals) on any listed collateral: wSOL, USDC, or another mint the protocol lists. They sell on an exponential curve up to `market.saleCap`, then graduate to a Raydium CPMM pool paired with that collateral. The same calls work on them: `quoteBuy`, `quoteSell`, `spotPrice`, `buildBuyTransaction` and `buildSellTransaction` switch to the `launch_buy` / `launch_sell` instructions on their own, with the market's collateral and its token program. A wSOL buy is wrapped and unwrapped. On any other collateral the cash comes from the wallet's associated token account and nothing is wrapped.
 
-`getMarket` makes one extra read on launch markets, the vault balance (`market.vaultBalance`). Quotes still need no RPC call.
+`getMarket` makes one extra read on launch markets, in a single call: the vault balance (`market.vaultBalance`) and the collateral mint (`market.collateralDecimals`, and `market.collateralPaused` for a Token-2022 collateral). Quotes still need no RPC call.
+
+Each launch market records the tier it was created on and the raise its curve was built for:
+
+| Field | |
+|---|---|
+| `graduationTier` | `v2.LAUNCH_TIER`: `0` = the 85 SOL curve (wSOL only), `1` = "25k", `2` = "69k" |
+| `launchRaiseRaw` | the raise `R` in raw collateral: what buyers pay in total, net of fees, to reach the sale cap. `0` on markets created before it was recorded |
+
+`v2.launchRaise(market)` returns `launchRaiseRaw`, or the curve's price for the whole sale when it is not recorded. On a non-wSOL collateral the tiers and their raises come from the collateral's config: `sdk.getCollateralConfig(mint)` returns `launchRaiseRaw` and `launchTiers`, the tiers a launch market can be created on. The curve starts at `v2.launchP0FromRaise(R)` and ends 10x higher at the sale cap.
+
+A launch buy must leave the market's vault backing the floor (`vault ≥ floor × supply`). The program reverts a buy that would not. `quoteBuy` throws `CurveMathError("LawOneViolated")` for such a buy instead of returning a quote. Quotes throw `CollateralPaused` while a Token-2022 collateral is paused, because every transfer of that mint fails.
+
+Since 0.7.0, launch quotes run on the market's own current curve (floor band, ramp, then the launch curve, refitted on-chain after a sell lands in the floor band), and the builders create the receiving token account first, as the program no longer does.
 
 ```typescript
-const buy = sdk.quoteBuy(market, 2_000_000_000n); // 2 SOL in
+const buy = sdk.quoteBuy(market, 2_000_000_000n); // 2 SOL in (or 2,000 USDC on a USDC market: 6 decimals)
 if ("capHit" in buy && buy.capHit) {
   // This buy fills the last tokens of the sale: only buy.cashUsed is spent,
-  // the rest of the SOL stays in the wallet.
+  // the rest of the cash stays in the wallet.
 }
 ```
 
@@ -120,6 +133,17 @@ Trading on the program depends on `market.launchPhase`:
 | `2` graduated | the token trades on its Raydium pool, at `v2.launchPoolPda(market.address)` | the builders throw with the pool address |
 
 Deposit, borrow and leverage don't exist on launch markets, so those builders throw. Creators claim their fees with `buildClaimCreatorFeesTransaction`, as on any market.
+
+The low-level builders for launch creation, graduation and admin are exported under `v2` too. Each returns the instruction; you sign and send it.
+
+| Builder | Instruction | Who signs |
+|---|---|---|
+| `buildInitLaunchMarket` | `init_launch_market`, on any listed collateral and tier | the creator |
+| `buildGraduate` | `graduate`, into the Raydium pool | the protocol's graduation crank only |
+| `buildClaimLpFees` | `claim_lp_fees`, from the graduated pool's fees | the protocol's graduation crank only |
+| `buildSetCollateralLaunchParams` | `set_collateral_launch_params`, the raises of tiers 1 and 2 on a collateral | the protocol admin |
+
+`graduate` and `claim_lp_fees` carry 31 accounts. Send them as v0 transactions with an address lookup table, with a raised compute limit (`GRADUATE_CU_LIMIT`, `CLAIM_LP_FEES_CU_LIMIT`). A Token-2022 collateral that Raydium CP-Swap only pools through its whitelist also needs `v2.raydiumSupportMintPda(mint)` as the last argument of `buildSetCollateralLaunchParams`, `buildInitLaunchMarket` and `buildGraduate`. The Raydium program ids follow the Rise Pro program id in use: mainnet ids for the mainnet program, devnet ids otherwise.
 
 ### Lending, leverage and creator fees
 
