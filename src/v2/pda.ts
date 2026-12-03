@@ -18,9 +18,33 @@ export const reflectionVaultPda = (market: PublicKey, pid: PublicKey = v2Program
   PublicKey.findProgramAddressSync([seed("reflection_vault"), market.toBuffer()], pid)[0];
 export const teamVaultPda = (mintMain: PublicKey, pid: PublicKey = v2ProgramId()) =>
   PublicKey.findProgramAddressSync([seed("team_vault"), mintMain.toBuffer()], pid)[0];
+/** Per-collateral config (decimals, min trade, launch tiers). */
+export const collateralConfigPda = (mintMain: PublicKey, pid: PublicKey = v2ProgramId()) =>
+  PublicKey.findProgramAddressSync([seed("collateral"), mintMain.toBuffer()], pid)[0];
 /** Raydium CPMM pool of a graduated launch market. */
 export const launchPoolPda = (market: PublicKey, pid: PublicKey = v2ProgramId()) =>
   PublicKey.findProgramAddressSync([seed("launch_pool"), market.toBuffer()], pid)[0];
+/** Authority of a launch market's pool (["pool_auth", market]). */
+export const poolAuthorityPda = (market: PublicKey, pid: PublicKey = v2ProgramId()) =>
+  PublicKey.findProgramAddressSync([seed("pool_auth"), market.toBuffer()], pid)[0];
+/** Fee NFT mint of a graduated launch market's locked LP (["launch_nft", market]). */
+export const launchNftPda = (market: PublicKey, pid: PublicKey = v2ProgramId()) =>
+  PublicKey.findProgramAddressSync([seed("launch_nft"), market.toBuffer()], pid)[0];
+/** Global config (["config"]). */
+export const configPda = (pid: PublicKey = v2ProgramId()) =>
+  PublicKey.findProgramAddressSync([seed("config")], pid)[0];
+/** Fee schedule of one version (["fee_config", version u32 LE]). */
+export const feeConfigPda = (version: number, pid: PublicKey = v2ProgramId()) => {
+  const v = Buffer.alloc(4);
+  v.writeUInt32LE(version >>> 0);
+  return PublicKey.findProgramAddressSync([seed("fee_config"), v], pid)[0];
+};
+/** Market token mint of a vanity seed (["mint", seed u64 LE]). */
+export const mintTokenPda = (vanitySeed: bigint | number | string, pid: PublicKey = v2ProgramId()) => {
+  const v = Buffer.alloc(8);
+  v.writeBigUInt64LE(BigInt(vanitySeed));
+  return PublicKey.findProgramAddressSync([seed("mint"), v], pid)[0];
+};
 export const eventAuthorityPda = (pid: PublicKey = v2ProgramId()) =>
   PublicKey.findProgramAddressSync([seed("__event_authority")], pid)[0];
 
@@ -32,6 +56,12 @@ export const PDA_V2 = {
   position: positionPda,
   reflectionVault: reflectionVaultPda,
   teamVault: teamVaultPda,
+  collateralConfig: collateralConfigPda,
   launchPool: launchPoolPda,
+  poolAuthority: poolAuthorityPda,
+  launchNft: launchNftPda,
+  config: configPda,
+  feeConfig: feeConfigPda,
+  mintToken: mintTokenPda,
   eventAuthority: eventAuthorityPda,
 };

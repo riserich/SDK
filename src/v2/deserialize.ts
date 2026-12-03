@@ -115,6 +115,15 @@ export interface RiseProMarketAccount {
   saleCap: bigint;
   /** Launch markets only: slot of the Raydium migration (0 until graduated). */
   graduatedSlot: bigint;
+  /** Launch markets only: the graduation tier the market was created on
+   *  (`LAUNCH_TIER`: 0 = the 85 SOL curve, 1 = "25k", 2 = "69k"). Only
+   *  recorded when `launchRaiseRaw != 0`; 0 on older markets. */
+  graduationTier: number;
+  /** Launch markets only: the raise `R` (raw `mint_main` units) the curve was
+   *  built for, the net collateral buyers pay in total to reach `saleCap`.
+   *  0 = not recorded (markets created before risepro-program #43), not a zero
+   *  raise: use `launchRaise(m)`, which falls back to the curve area. */
+  launchRaiseRaw: bigint;
 }
 
 /** Decode a raw Market account (including the 8-byte discriminator). */
@@ -194,6 +203,9 @@ export function decodeRiseProMarket(data: Buffer): RiseProMarketAccount | null {
   const saleCap = r.u64();
   r.u8(); // pool_authority_bump
   const graduatedSlot = r.u64();
+  // risepro-program #43: carved out of `reserved` (27 -> 18), offsets unchanged.
+  const graduationTier = r.u8();
+  const launchRaiseRaw = r.u64();
 
   return {
     hingeX,
@@ -213,5 +225,39 @@ export function decodeRiseProMarket(data: Buffer): RiseProMarketAccount | null {
     peakPrice, peakSlot, reflexiveArmRatioMbps, reflexiveBandMbps,
     reflexiveStepBps, lastRaiseSlot, minRampHeadroomX,
     marketKind, launchPhase, saleCap, graduatedSlot,
+    graduationTier, launchRaiseRaw,
   };
+}
+
+// CollateralConfig layout (IDL `CollateralConfig`, PDA ["collateral", mint]):
+// disc(8) | bump u8 | mint_main pk | decimals u8 | min_trade_amount u64 |
+// launch_raise_raw [u64; 2] | reserved [u8; 16].
+export const RISE_PRO_COLLATERAL_CONFIG_DISC = Buffer.from([
+  150, 147, 210, 201, 79, 202, 93, 49,
+]);
+
+export interface RiseProCollateralConfigAccount {
+  bump: number;
+  mintMain: string;
+  /** The collateral mint's decimals, cached from the mint on-chain. */
+  decimals: number;
+  /** Anti-dust minimum of a trade on this collateral (raw units). */
+  minTradeAmount: bigint;
+  /** Launch raise `R` (raw collateral) of tier 1 ("25k") and tier 2 ("69k");
+   *  0 = tier not offered. Always [0, 0] on wSOL, whose tiers are constants
+   *  (`LAUNCH_SOL_RAISE_LAMPORTS`). */
+  launchRaiseRaw: [bigint, bigint];
+}
+
+/** Decode a raw CollateralConfig account (including the discriminator). */
+export function decodeRiseProCollateralConfig(data: Buffer): RiseProCollateralConfigAccount | null {
+  if (data.length < 8 + 1 + 32 + 1 + 8 + 16) return null;
+  if (!data.subarray(0, 8).equals(RISE_PRO_COLLATERAL_CONFIG_DISC)) return null;
+  const r = new R(data.subarray(8));
+  const bump = r.u8();
+  const mintMain = r.pk();
+  const decimals = r.u8();
+  const minTradeAmount = r.u64();
+  const launchRaiseRaw: [bigint, bigint] = [r.u64(), r.u64()];
+  return { bump, mintMain, decimals, minTradeAmount, launchRaiseRaw };
 }
