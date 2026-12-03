@@ -2,10 +2,12 @@
 // build the SDK transaction, simulate it against the live program (nothing is
 // signed or sent) and compare the realized token / cash delta to the quote,
 // to the raw unit. Run: RPC=<devnet rpc url> npm run build && node tests/devnet-parity.js
+// Optional: WALLET=<pubkey> (simulated as the signer; holdings drive the sells),
+// MARKETS=<comma-separated market addresses>.
 const { RiseProSDK, v2 } = require('../dist/index.js');
 const DEVNET_V2_PROGRAM_ID = v2.DEVNET_V2_PROGRAM_ID;
 const { PublicKey } = require('@solana/web3.js');
-const { getAssociatedTokenAddressSync, TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, NATIVE_MINT } = require('@solana/spl-token');
+const { getAssociatedTokenAddressSync, TOKEN_2022_PROGRAM_ID, NATIVE_MINT } = require('@solana/spl-token');
 
 const WALLET = new PublicKey(process.env.WALLET || '7KMCpqVch6huFr1GmEk1KY8w5htxwCuNwuX6wSQm7doQ');
 const MARKETS = (process.env.MARKETS || [
@@ -14,7 +16,8 @@ const MARKETS = (process.env.MARKETS || [
   'CzS44gQ9BHdKYhDHSuWBjPao7LMZRfswpUBcFzUPSKX9', // live ramp, capacity-clamped exits
   'EwEFqSf8PaSP2axkqtkYtSfaATQiWzpu4WT7TPazYHVH', // live ramp
   'GrP3TSCJt9fdHtM524NJtyUkzQf8y8NRUmL7qbpHdzXh', // SOL collateral
-  '7M1aS71uLHfDRf5Mxrx68Jr9Nf9Mek8Qc91B1d9hxkxZ', // launch market, bonding (launch_buy / launch_sell)
+  '7M1aS71uLHfDRf5Mxrx68Jr9Nf9Mek8Qc91B1d9hxkxZ', // launch market, bonding; vault short of the floor: buys refused (LawOneViolated)
+  '3yNmfAVpgXvm1KxDKjHqU2ev1SCANrz6RFREVPgFsFLB', // launch market on USDC-Dev (tier 1, R = 6851 USDC), 9-decimal token
 ].join(',')).split(',').map((s) => new PublicKey(s.trim()));
 
 const amountOf = (acc) => (acc ? Buffer.from(acc.data[0], 'base64').readBigUInt64LE(64) : 0n);
@@ -42,28 +45,40 @@ async function run() {
     const m = await sdk.getMarket(marketAddr);
     const isSol = m.mintMainPk.equals(NATIVE_MINT);
     const tokenAta = getAssociatedTokenAddressSync(m.mintTokenPk, WALLET, true, TOKEN_2022_PROGRAM_ID);
-    const cashAta = getAssociatedTokenAddressSync(m.mintMainPk, WALLET, true, TOKEN_PROGRAM_ID);
+    const cashAta = getAssociatedTokenAddressSync(m.mintMainPk, WALLET, true, m.tokenProgramMainPk);
     const tokPre = await balance(sdk.connection, tokenAta);
     const cashPre = isSol ? 0n : await balance(sdk.connection, cashAta);
-    const unit = 10n ** BigInt(m.tokenDecimals);
-    console.log(`\n${marketAddr.toBase58().slice(0, 6)}… supply ${m.tokenSupply} ${isSol ? '(SOL)' : ''} spot ${sdk.spotPriceNumber(m).toFixed(6)}`);
+    // Buys are sized in collateral units: a launch token has 9 decimals, its
+    // collateral may have 6 (USDC).
+    const unit = 10n ** BigInt(m.collateralDecimals);
+    console.log(`\n${marketAddr.toBase58().slice(0, 6)}… supply ${m.tokenSupply} ${isSol ? '(SOL)' : `(collateral ${m.collateralDecimals} decimals)`} spot ${sdk.spotPriceNumber(m).toPrecision(6)} per token`);
 
     const isLaunch = m.marketKind === v2.MARKET_KIND_LAUNCH;
-    if (isLaunch) console.log(`  launch market: phase ${m.launchPhase}, sold ${m.tokenSupply} / cap ${m.saleCap}, vault ${m.vaultBalance}`);
-    const buys = isSol ? [unit / 100n, unit / 10n] : [5n * unit, 500n * unit, 50_000n * unit];
-    // Launch: a buy far above what the rest of the cap costs must partial-fill exactly to the cap.
-    if (isLaunch && m.launchPhase === v2.LAUNCH_PHASE.BONDING) buys.push(100n * unit);
+    if (isLaunch) console.log(`  launch market: phase ${m.launchPhase}, tier ${m.graduationTier}, raise ${v2.launchRaise(m)}, sold ${m.tokenSupply} / cap ${m.saleCap}, vault ${m.vaultBalance}`);
+    const buys = isSol ? [unit / 100n, unit / 10n] : isLaunch ? [unit, 5n * unit] : [5n * unit, 500n * unit, 50_000n * unit];
+    // Launch: a buy of twice the raise (more than the rest of the sale costs)
+    // must partial-fill exactly to the cap. Simulated only, and only when the
+    // wallet holds that much collateral.
+    if (isLaunch && m.launchPhase === v2.LAUNCH_PHASE.BONDING) {
+      const capBuy = 2n * v2.launchRaise(m);
+      const held = isSol ? BigInt(await sdk.connection.getBalance(WALLET)) : cashPre;
+      if (held > capBuy) buys.push(capBuy);
+      else { console.log(`  cap buy ${capBuy} skipped: wallet holds ${held}`); skipped++; }
+    }
     for (const cash of buys) {
       let q;
       try { q = sdk.quoteBuy(m, cash); } catch (e) { console.log(`  buy ${cash}: quote refused (${e.message})`); skipped++; continue; }
       const tx = await sdk.buildBuyTransaction(m, WALLET, cash, q.tokenOut);
-      const s = await simulate(sdk, tx, [tokenAta]);
+      const s = await simulate(sdk, tx, isSol ? [tokenAta] : [tokenAta, cashAta]);
       if (s.err) { console.log(`  buy ${cash}: SIM FAIL ${s.err}`); bad++; continue; }
       const got = amountOf(s.accounts[0]) - tokPre;
       const capOk = !q.capHit || q.tokenOut === m.saleCap - m.tokenSupply;
-      const match = got === q.tokenOut && capOk;
+      // Off wSOL the cash leg is visible too: exactly cashUsed (launch) or cashIn leaves the wallet.
+      const spentOk = isSol || cashPre - amountOf(s.accounts[1]) === (q.cashUsed ?? cash);
+      const match = got === q.tokenOut && capOk && spentOk;
       match ? ok++ : bad++;
-      const cap = q.capHit ? ` [cap hit: cashUsed ${q.cashUsed} of ${cash}${capOk ? '' : ', ✗ not the remaining cap'}]` : '';
+      const cap = (q.capHit ? ` [cap hit: cashUsed ${q.cashUsed} of ${cash}${capOk ? '' : ', ✗ not the remaining cap'}]` : '')
+        + (spentOk ? '' : ` [✗ cash spent ${cashPre - amountOf(s.accounts[1])}]`);
       console.log(`  buy  ${String(cash).padStart(14)}: quote ${q.tokenOut} | chain ${got} ${match ? '✓' : '✗ MISMATCH'}  (${s.cu} CU)${cap}`);
     }
 
