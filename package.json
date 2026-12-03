@@ -12,7 +12,8 @@
     "dev": "tsc --watch",
     "test:devnet": "node tests/devnet-smoke.js",
     "test:parity": "node tests/devnet-parity.js",
-    "test:launch": "node tests/launch-vectors.js"
+    "test:launch": "node tests/launch-vectors.js",
+    "test:collateral": "node tests/launch-any-collateral.js"
   },
   "keywords": [
     "solana",
