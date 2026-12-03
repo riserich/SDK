@@ -11,6 +11,7 @@ import {
   BuyQuote,
   SellQuote,
   SellLedgers,
+  CurveMathError,
 } from "./math";
 import { RiseProMarketAccount } from "./deserialize";
 import {
@@ -21,10 +22,37 @@ import {
   LaunchBuyQuote,
 } from "./launch";
 
-/** A market plus, for launch markets, the SPL balance of its vault (launch
- *  markets back the floor with `vault.amount`, not `floor_reserve`).
- *  `RiseProSDK.getMarket` fills `vaultBalance` automatically. */
-export type QuotableMarket = RiseProMarketAccount & { vaultBalance?: bigint };
+/** A market plus what the account alone does not carry: for launch markets,
+ *  the SPL balance of the vault (launch markets back the floor with
+ *  `vault.amount`, not `floor_reserve`); the collateral mint's decimals; and
+ *  whether a Token-2022 collateral is paused. `RiseProSDK.getMarket` fills all
+ *  three. */
+export type QuotableMarket = RiseProMarketAccount & {
+  vaultBalance?: bigint;
+  /** Decimals of `mintMain`. Classic markets equal `tokenDecimals`; launch
+   *  tokens always have 9 decimals, whatever the collateral (USDC: 6). */
+  collateralDecimals?: number;
+  /** The collateral is a Token-2022 mint whose Pausable extension is paused:
+   *  every transfer reverts, so quotes throw `CollateralPaused`. */
+  collateralPaused?: boolean;
+};
+
+const WSOL_MINT = "So11111111111111111111111111111111111111112";
+
+/** Decimals of the market's collateral: `m.collateralDecimals` when known.
+ *  Otherwise classic markets use `tokenDecimals` (v2 enforces the equality)
+ *  and wSOL launch markets 9; a launch market on another collateral throws
+ *  rather than guess (its token has 9 decimals, USDC has 6). */
+export function collateralDecimalsOf(m: QuotableMarket): number {
+  if (m.collateralDecimals !== undefined) return m.collateralDecimals;
+  if (!isLaunchMarket(m)) return m.tokenDecimals;
+  if (m.mintMain === WSOL_MINT) return 9;
+  throw new Error("launch market on a non-wSOL collateral: pass `collateralDecimals` (use RiseProSDK.getMarket)");
+}
+
+function assertNotPaused(m: QuotableMarket): void {
+  if (m.collateralPaused) throw new CurveMathError("CollateralPaused");
+}
 
 function launchVault(m: QuotableMarket): bigint {
   if (m.vaultBalance === undefined) {
@@ -56,16 +84,21 @@ export function spotPrice(m: RiseProMarketAccount): bigint {
   return spotPriceQ64(curveStateFromMarket(m));
 }
 
-/** Spot price as a float in whole collateral units per whole token.
- *  Valid because v2 enforces tokenDecimals == collateralDecimals. */
-export function spotPriceNumber(m: RiseProMarketAccount): number {
-  return Number(spotPrice(m)) / 2 ** 64;
+/** Spot price as a float in whole collateral units per whole token (e.g. USDC
+ *  per token). The Q64.64 spot is raw collateral per raw token, so it is
+ *  scaled by 10^(tokenDecimals − collateralDecimals): a launch token (9
+ *  decimals) on USDC (6) is worth 1000x the raw ratio. `collateralDecimals`
+ *  defaults to `collateralDecimalsOf(m)`. */
+export function spotPriceNumber(m: QuotableMarket, collateralDecimals: number = collateralDecimalsOf(m)): number {
+  return (Number(spotPrice(m)) / 2 ** 64) * 10 ** (m.tokenDecimals - collateralDecimals);
 }
 
 /** Quote an exact-cash-in buy. `cashIn` in raw collateral units. Launch
  *  markets return a LaunchBuyQuote (`cashUsed` / `capHit` for the partial fill
- *  at the sale cap). */
+ *  at the sale cap) and throw `LawOneViolated` on a buy the program would
+ *  revert. */
 export function quoteBuy(m: QuotableMarket, cashIn: bigint): BuyQuote | LaunchBuyQuote {
+  assertNotPaused(m);
   if (isLaunchMarket(m)) return quoteLaunchBuy(m, cashIn, launchVault(m));
   return quoteBuyState(
     curveStateFromMarket(m),
@@ -81,6 +114,7 @@ export function quoteBuy(m: QuotableMarket, cashIn: bigint): BuyQuote | LaunchBu
 /** Quote an exact-token-in sell. The Law-1 exit clamp is applied using the
  *  market's own ledgers, exactly like sell.rs. */
 export function quoteSell(m: QuotableMarket, tokenIn: bigint): SellQuote {
+  assertNotPaused(m);
   if (isLaunchMarket(m)) return quoteLaunchSell(m, tokenIn, launchVault(m));
   const ledgers: SellLedgers = {
     floorReserve: m.floorReserve,
