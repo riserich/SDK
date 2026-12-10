@@ -13,7 +13,9 @@
     "test:devnet": "node tests/devnet-smoke.js",
     "test:parity": "node tests/devnet-parity.js",
     "test:launch": "node tests/launch-vectors.js",
-    "test:collateral": "node tests/launch-any-collateral.js"
+    "test:collateral": "node tests/launch-any-collateral.js",
+    "test:transfer-fee": "node tests/launch-transfer-fee.js",
+    "test:devnet-transfer-fee": "node tests/devnet-transfer-fee.js"
   },
   "keywords": [
     "solana",

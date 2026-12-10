@@ -20,13 +20,15 @@ import {
   quoteLaunchBuy,
   quoteLaunchSell,
   LaunchBuyQuote,
+  LaunchSellQuote,
 } from "./launch";
+import { CollateralTransferFee, NO_TRANSFER_FEE } from "./transfer-fee";
 
 /** A market plus what the account alone does not carry: for launch markets,
  *  the SPL balance of the vault (launch markets back the floor with
- *  `vault.amount`, not `floor_reserve`); the collateral mint's decimals; and
- *  whether a Token-2022 collateral is paused. `RiseProSDK.getMarket` fills all
- *  three. */
+ *  `vault.amount`, not `floor_reserve`); the collateral mint's decimals;
+ *  whether a Token-2022 collateral is paused; and its transfer fee.
+ *  `RiseProSDK.getMarket` fills all four. */
 export type QuotableMarket = RiseProMarketAccount & {
   vaultBalance?: bigint;
   /** Decimals of `mintMain`. Classic markets equal `tokenDecimals`; launch
@@ -35,6 +37,18 @@ export type QuotableMarket = RiseProMarketAccount & {
   /** The collateral is a Token-2022 mint whose Pausable extension is paused:
    *  every transfer reverts, so quotes throw `CollateralPaused`. */
   collateralPaused?: boolean;
+  /** The collateral's Token-2022 transfer fee at the current epoch
+   *  (`transferFeeQuoter`). Omitted = none (wSOL, SPL Token, Token-2022
+   *  without the extension). Only launch markets can have one. */
+  transferFee?: CollateralTransferFee;
+};
+
+/** A market-level sell quote: `payout` leaves the vault, `received` reaches
+ *  the seller (after the collateral's transfer fee, launch markets only; equal
+ *  to `payout` otherwise). Slippage (`min_cash_out`) is checked on `received`. */
+export type MarketSellQuote = SellQuote & {
+  transferFee: bigint;
+  received: bigint;
 };
 
 const WSOL_MINT = "So11111111111111111111111111111111111111112";
@@ -99,7 +113,7 @@ export function spotPriceNumber(m: QuotableMarket, collateralDecimals: number = 
  *  revert. */
 export function quoteBuy(m: QuotableMarket, cashIn: bigint): BuyQuote | LaunchBuyQuote {
   assertNotPaused(m);
-  if (isLaunchMarket(m)) return quoteLaunchBuy(m, cashIn, launchVault(m));
+  if (isLaunchMarket(m)) return quoteLaunchBuy(m, cashIn, launchVault(m), m.transferFee ?? NO_TRANSFER_FEE);
   return quoteBuyState(
     curveStateFromMarket(m),
     cashIn,
@@ -112,16 +126,17 @@ export function quoteBuy(m: QuotableMarket, cashIn: bigint): BuyQuote | LaunchBu
 }
 
 /** Quote an exact-token-in sell. The Law-1 exit clamp is applied using the
- *  market's own ledgers, exactly like sell.rs. */
-export function quoteSell(m: QuotableMarket, tokenIn: bigint): SellQuote {
+ *  market's own ledgers, exactly like sell.rs. `received` is what the seller
+ *  gets (after a launch collateral's transfer fee): compute `minCashOut` on it. */
+export function quoteSell(m: QuotableMarket, tokenIn: bigint): MarketSellQuote {
   assertNotPaused(m);
-  if (isLaunchMarket(m)) return quoteLaunchSell(m, tokenIn, launchVault(m));
+  if (isLaunchMarket(m)) return quoteLaunchSell(m, tokenIn, launchVault(m), m.transferFee ?? NO_TRANSFER_FEE);
   const ledgers: SellLedgers = {
     floorReserve: m.floorReserve,
     priceReserve: m.priceReserve,
     totalDebt: m.totalDebt,
   };
-  return quoteSellState(
+  const q = quoteSellState(
     curveStateFromMarket(m),
     tokenIn,
     BigInt(m.sellFeeMbps),
@@ -130,4 +145,16 @@ export function quoteSell(m: QuotableMarket, tokenIn: bigint): SellQuote {
     ledgers,
     BigInt(m.reflectionBps),
   );
+  // Classic curve markets cannot use a fee collateral (the program refuses it).
+  return { ...q, transferFee: 0n, received: q.payout };
+}
+
+/** `amount` less `slippageBps` (floored): the minimum out to pass a builder.
+ *  Apply it to `BuyQuote.tokenOut` or to `MarketSellQuote.received` /
+ *  `RaydiumSwapQuote.amountOut` (what the trader receives, after any transfer
+ *  fee), never to a sell's `payout`. */
+export function minOutWithSlippage(amount: bigint, slippageBps: bigint | number): bigint {
+  const bps = BigInt(slippageBps);
+  if (bps < 0n || bps > 10_000n) throw new Error("slippageBps must be within [0, 10000]");
+  return (amount * (10_000n - bps)) / 10_000n;
 }

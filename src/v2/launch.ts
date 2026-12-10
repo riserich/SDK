@@ -48,6 +48,7 @@ import {
   MBPS_DENOMINATOR,
 } from "./math";
 import { RiseProMarketAccount } from "./deserialize";
+import { CollateralTransferFee, NO_TRANSFER_FEE } from "./transfer-fee";
 import {
   CURVE_KIND_LAUNCH_EXP,
   LAUNCH_CURVE_K_Q96,
@@ -373,6 +374,22 @@ export interface LaunchBuyQuote extends BuyQuote {
   /** Floor after the fill, Q64.64. A buy never moves it (the crank raises it
    *  afterwards), so this is the current `floorPrice`. */
   floorAfter: bigint;
+  /** Token-2022 transfer fee withheld on the vault leg (`cashUsed` less the
+   *  creator and team legs) when the collateral has a transfer fee: `net` is
+   *  already after it (the curve is quoted on what reaches the vault). 0
+   *  without a fee. The creator / team legs lose their own transfer fee on
+   *  arrival too; that does not change the buyer's tokens. */
+  transferFee: bigint;
+}
+
+export interface LaunchSellQuote extends SellQuote {
+  /** Token-2022 transfer fee withheld from `payout` at the seller's account
+   *  (0 without a fee collateral). */
+  transferFee: bigint;
+  /** What the seller receives: `payout - transferFee`. launch_sell checks
+   *  `min_cash_out` against this, so compute slippage on it, not on `payout`
+   *  (`payout` is what leaves the vault, SellEvent.payout). */
+  received: bigint;
 }
 
 const feeLegs = (m: RiseProMarketAccount, base: bigint, rateMbps: number): FeeLegs =>
@@ -384,52 +401,71 @@ function requireBonding(m: RiseProMarketAccount): void {
 
 /** Quote an exact-cash-in `launch_buy` — launch_buy.rs mirror, including the
  *  partial fill at the sale cap and Law 1: after the transfers the vault
- *  (`vaultBalance`, its SPL balance, plus this buy's cash less the creator and
- *  team legs) must cover `ceil(floor · supply_after)`, or the program reverts
+ *  (`vaultBalance`, its SPL balance, plus what this buy's vault leg actually
+ *  delivers) must cover `ceil(floor · supply_after)`, or the program reverts
  *  with LawOneViolated (assert_floor_backed). Such a buy throws
  *  `CurveMathError("LawOneViolated")` here instead of quoting a transaction
- *  that cannot land. */
+ *  that cannot land.
+ *
+ *  `transferFee`: the collateral's Token-2022 transfer fee at the current
+ *  epoch (`MarketV2.transferFee`, or `transferFeeQuoter(cfg, epoch)`); omitted
+ *  = none (wSOL, SPL Token). The vault leg arrives less its fee, so the curve
+ *  is quoted on `cashIn - legs.total - fee(cashIn - legs.creator - legs.team)`,
+ *  and a capped fill grosses the cap's cost up through the inverse fee. */
 export function quoteLaunchBuy(
   m: RiseProMarketAccount,
   cashIn: bigint,
   vaultBalance: bigint,
+  transferFee: CollateralTransferFee = NO_TRANSFER_FEE,
 ): LaunchBuyQuote {
   requireBonding(m);
   const S = m.tokenSupply;
   const rate = BigInt(m.buyFeeMbps);
   if (S >= m.saleCap) throw new CurveMathError("LaunchCapReached");
   if (cashIn < m.minTradeAmount) throw new CurveMathError("TradeBelowMinimum");
+  const tf = transferFee;
 
+  // Step 1: fee off the top, then the transfer fee on the vault leg.
   let cashUsed = cashIn;
   let fee = feeLegs(m, cashUsed, m.buyFeeMbps);
   if (fee.total > cashUsed) throw new CurveMathError("MathOverflow");
-  let net = cashUsed - fee.total;
+  let tfee = tf.fee(cashUsed - fee.creator - fee.team);
+  let net = satSub(cashUsed - fee.total, tfee);
   if (net <= 0n) throw new CurveMathError("DustTrade");
   const curve = LaunchCurve.of(m);
   const q = launchOverlay(m);
   let { t, cost } = launchFillOn(q, curve, launchCurveFrom(m), S, net);
 
+  // Step 2: cap the fill; gross the cap's cost (plus the vault leg's transfer
+  // fee) up to the smallest cash whose net covers it: +1 steps, then doubling
+  // steps after the 9th try, up to 64 tries (launch_buy.rs).
   let capHit = false;
   const remaining = m.saleCap - S;
   if (t >= remaining) {
     capHit = true;
     t = remaining;
     cost = toU64(ceilQ64(q.cost(S, toU64(S + remaining))));
-    cashUsed = ceilDiv(cost * MBPS_DENOMINATOR, MBPS_DENOMINATOR - rate);
-    for (let i = 0; i < 8; i++) {
+    const spentSent = toU64(cost + tf.inverse(cost));
+    cashUsed = toU64(ceilDiv(spentSent * MBPS_DENOMINATOR, MBPS_DENOMINATOR - rate));
+    let step = 1n;
+    for (let i = 0; i < 64; i++) {
       fee = feeLegs(m, cashUsed, m.buyFeeMbps);
-      net = cashUsed - fee.total;
+      if (fee.total > cashUsed) throw new CurveMathError("MathOverflow");
+      tfee = tf.fee(cashUsed - fee.creator - fee.team);
+      net = satSub(cashUsed - fee.total, tfee);
       if (net >= cost) break;
-      cashUsed += 1n;
+      cashUsed = toU64(cashUsed + step);
+      if (i >= 8) step = satMul(step, 2n);
     }
     if (net < cost || cashUsed > cashIn) throw new CurveMathError("MathCorruption");
   }
   if (t <= 0n) throw new CurveMathError("DustOutput");
 
-  // launch_buy.rs step 4: the floor leg stays in the vault with the net.
+  // launch_buy.rs: Law 1 on the vault as reloaded after the transfers — the
+  // vault leg less the transfer fee Token-2022 withholds on it.
   const soldAfter = S + t;
   const toVault = cashUsed - fee.creator - fee.team;
-  if (vaultBalance + toVault < ceilMulQ64(m.floorPrice, soldAfter)) {
+  if (vaultBalance + toVault - tfee < ceilMulQ64(m.floorPrice, soldAfter)) {
     throw new CurveMathError("LawOneViolated");
   }
   return {
@@ -442,6 +478,7 @@ export function quoteLaunchBuy(
     cashUsed,
     capHit,
     floorAfter: m.floorPrice,
+    transferFee: tfee,
   };
 }
 
@@ -449,12 +486,17 @@ export function quoteLaunchBuy(
  *  is the effective-curve value, clamped so the tokens left stay backed at the
  *  floor (`bookShortfall` = the clamped part). A sale landing in the floor band
  *  refits the curve on-chain after paying: the payout is unaffected, and
- *  `spotAfter` (the floor there) is read on the pre-sale curve. */
+ *  `spotAfter` (the floor there) is read on the pre-sale curve.
+ *
+ *  `payout` is what leaves the vault; `received` is what the seller gets after
+ *  the collateral's transfer fee (`transferFee`, same parameter as
+ *  `quoteLaunchBuy`). The program checks `min_cash_out` against `received`. */
 export function quoteLaunchSell(
   m: RiseProMarketAccount,
   tokenIn: bigint,
   vaultBalance: bigint,
-): SellQuote {
+  transferFee: CollateralTransferFee = NO_TRANSFER_FEE,
+): LaunchSellQuote {
   requireBonding(m);
   const S = m.tokenSupply;
   const F = m.floorPrice;
@@ -469,12 +511,16 @@ export function quoteLaunchSell(
   if (gross <= 0n) throw new CurveMathError("DustOutput");
   if (gross < m.minTradeAmount) throw new CurveMathError("TradeBelowMinimum");
   const fee = feeLegs(m, gross, m.sellFeeMbps);
+  const payout = gross - fee.total;
+  const tfee = transferFee.fee(payout);
   return {
     gross,
     fee,
     reflection: 0n,
-    payout: gross - fee.total,
+    payout,
     spotAfter: q.effPrice(soldAfter),
     bookShortfall: grossCurve - gross,
+    transferFee: tfee,
+    received: satSub(payout, tfee),
   };
 }
