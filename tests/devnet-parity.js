@@ -18,6 +18,7 @@ const MARKETS = (process.env.MARKETS || [
   'GrP3TSCJt9fdHtM524NJtyUkzQf8y8NRUmL7qbpHdzXh', // SOL collateral
   '7M1aS71uLHfDRf5Mxrx68Jr9Nf9Mek8Qc91B1d9hxkxZ', // launch market, bonding; vault short of the floor: buys refused (LawOneViolated)
   '3yNmfAVpgXvm1KxDKjHqU2ev1SCANrz6RFREVPgFsFLB', // launch market on USDC-Dev (tier 1, R = 6851 USDC), 9-decimal token
+  'D4aTk2YwBzEZjr9guQw4uR8shNMP72p64a34QH9LmXnG', // launch market on a 1% transfer-fee Token-2022 collateral (tier 1, R = 300)
 ].join(',')).split(',').map((s) => new PublicKey(s.trim()));
 
 const amountOf = (acc) => (acc ? Buffer.from(acc.data[0], 'base64').readBigUInt64LE(64) : 0n);
@@ -66,6 +67,9 @@ async function run() {
       else { console.log(`  cap buy ${capBuy} skipped: wallet holds ${held}`); skipped++; }
     }
     for (const cash of buys) {
+      // Off wSOL the simulated signer must hold the collateral it spends
+      // (a wallet with none of it would revert with Custom:1, not an SDK issue).
+      if (!isSol && cashPre < cash) { console.log(`  buy ${cash} skipped: wallet holds ${cashPre} of the collateral`); skipped++; continue; }
       let q;
       try { q = sdk.quoteBuy(m, cash); } catch (e) { console.log(`  buy ${cash}: quote refused (${e.message})`); skipped++; continue; }
       const tx = await sdk.buildBuyTransaction(m, WALLET, cash, q.tokenOut);
@@ -88,7 +92,9 @@ async function run() {
       if (tin === 0n) continue;
       let q;
       try { q = sdk.quoteSell(m, tin); } catch (e) { console.log(`  sell ${pct}%: quote refused (${e.message})`); skipped++; continue; }
-      const tx = await sdk.buildSellTransaction(m, WALLET, tin, q.payout);
+      // min_cash_out is checked on what the seller receives (after a launch
+      // collateral's transfer fee; = payout otherwise).
+      const tx = await sdk.buildSellTransaction(m, WALLET, tin, q.received);
       if (isSol) {
         const s = await simulate(sdk, tx, []);
         s.err ? bad++ : ok++;
@@ -98,9 +104,9 @@ async function run() {
       const s = await simulate(sdk, tx, [cashAta]);
       if (s.err) { console.log(`  sell ${pct}%: SIM FAIL ${s.err}`); bad++; continue; }
       const got = amountOf(s.accounts[0]) - cashPre;
-      const match = got === q.payout;
+      const match = got === q.received;
       match ? ok++ : bad++;
-      console.log(`  sell ${String(pct).padStart(3)}%: quote ${q.payout}${q.bookShortfall > 0n ? ' (clamped)' : ''} | chain ${got} ${match ? '✓' : '✗ MISMATCH'}  (${s.cu} CU)`);
+      console.log(`  sell ${String(pct).padStart(3)}%: quote ${q.received}${q.transferFee > 0n ? ` (payout ${q.payout} - transfer fee ${q.transferFee})` : ''}${q.bookShortfall > 0n ? ' (clamped)' : ''} | chain ${got} ${match ? '✓' : '✗ MISMATCH'}  (${s.cu} CU)`);
     }
   }
   console.log(`\nRESULT: ${ok} exact, ${bad} failed/mismatched, ${skipped} skipped`);

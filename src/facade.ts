@@ -7,7 +7,7 @@
 import { Connection, PublicKey, VersionedTransaction } from "@solana/web3.js";
 import { RiseSDK } from "./index";
 import { RISE_PROGRAM_ID } from "./constants";
-import { RiseProSDK, MarketV2 } from "./v2";
+import { RiseProSDK, MarketV2, minOutWithSlippage } from "./v2";
 
 export type RiseVersion = 1 | 2;
 
@@ -67,12 +67,22 @@ export class Rise {
     market: PublicKey;
     cashIn: Amount;
     minTokenOut?: Amount;
+    /** v2 only, when `minTokenOut` is omitted: the minimum is the quote's
+     *  `tokenOut` less this many bps (transfer fee included in the quote). */
+    slippageBps?: number | bigint;
     version?: RiseVersion;
   }): Promise<VersionedTransaction> {
     const v = p.version ?? (await this.detectVersion(p.market));
     if (v === 2) {
       const m = await this.v2.getMarket(p.market);
-      return this.v2.buildBuyTransaction(m, p.wallet, p.cashIn, p.minTokenOut ?? 0n);
+      let min: Amount = p.minTokenOut ?? 0n;
+      if (p.minTokenOut === undefined && p.slippageBps !== undefined) {
+        min = minOutWithSlippage(this.v2.quoteBuy(m, p.cashIn).tokenOut, p.slippageBps);
+      }
+      return this.v2.buildBuyTransaction(m, p.wallet, p.cashIn, min);
+    }
+    if (p.minTokenOut === undefined && p.slippageBps !== undefined) {
+      throw new Error("Rise: slippageBps is v2-only; pass minTokenOut on a v1 market");
     }
     return this.v1.buildBuyTransaction(
       p.market, p.wallet, toV1Amount(p.cashIn), toV1Amount(p.minTokenOut ?? 0),
@@ -83,13 +93,25 @@ export class Rise {
     wallet: PublicKey;
     market: PublicKey;
     tokenIn: Amount;
+    /** Checked on what the seller receives (after a launch collateral's
+     *  transfer fee): derive it from `quoteSell(...).received`. */
     minCashOut?: Amount;
+    /** v2 only, when `minCashOut` is omitted: the minimum is the quote's
+     *  `received` (after the transfer fee) less this many bps. */
+    slippageBps?: number | bigint;
     version?: RiseVersion;
   }): Promise<VersionedTransaction> {
     const v = p.version ?? (await this.detectVersion(p.market));
     if (v === 2) {
       const m = await this.v2.getMarket(p.market);
-      return this.v2.buildSellTransaction(m, p.wallet, p.tokenIn, p.minCashOut ?? 0n);
+      let min: Amount = p.minCashOut ?? 0n;
+      if (p.minCashOut === undefined && p.slippageBps !== undefined) {
+        min = minOutWithSlippage(this.v2.quoteSell(m, p.tokenIn).received, p.slippageBps);
+      }
+      return this.v2.buildSellTransaction(m, p.wallet, p.tokenIn, min);
+    }
+    if (p.minCashOut === undefined && p.slippageBps !== undefined) {
+      throw new Error("Rise: slippageBps is v2-only; pass minCashOut on a v1 market");
     }
     return this.v1.buildSellTransaction(
       p.market, p.wallet, toV1Amount(p.tokenIn), toV1Amount(p.minCashOut ?? 0),

@@ -34,6 +34,10 @@ const market = await rise.getMarket(mint);
 // Unsigned VersionedTransactions, for either version.
 const buyTx = await rise.buildBuyTransaction({ wallet, market: mint, cashIn: 10_000_000n, minTokenOut: 0n });
 const sellTx = await rise.buildSellTransaction({ wallet, market: mint, tokenIn: 1_000_000n, minCashOut: 0n });
+
+// v2: let the facade compute the minimum from a fresh quote (1%), on what the
+// wallet receives (after a collateral transfer fee, if any).
+const safeSellTx = await rise.buildSellTransaction({ wallet, market: mint, tokenIn: 1_000_000n, slippageBps: 100 });
 ```
 
 Quotes use the version-specific clients, available on the facade as `rise.v1` and `rise.v2`:
@@ -80,7 +84,8 @@ buy.fee.total;   // trading fee (plus buy.reflection when the token has a reflec
 buy.spotAfter;   // spot after the trade, Q64.64
 
 const sell = sdk.quoteSell(market, 1_000_000n);  // 1 token in
-sell.payout;         // collateral received, after fees
+sell.received;       // collateral the wallet receives: after fees and, on a launch market, the collateral's transfer fee
+sell.payout;         // collateral leaving the vault after fees (= received unless the collateral has a transfer fee)
 sell.bookShortfall;  // > 0 when the exit is capped by the market's reserves (already deducted from payout)
 ```
 
@@ -89,9 +94,11 @@ Quotes are bit-exact with the program: the realized result equals the quote when
 ### Buy / sell
 
 ```typescript
-const slippageBps = 100n; // 1%
-const buyTx = await sdk.buildBuyTransaction(market, wallet, 10_000_000n, (buy.tokenOut * (10_000n - slippageBps)) / 10_000n);
-const sellTx = await sdk.buildSellTransaction(market, wallet, 1_000_000n, (sell.payout * (10_000n - slippageBps)) / 10_000n);
+import { v2 } from "@riserich/sdk";
+const slippageBps = 100; // 1%
+const buyTx = await sdk.buildBuyTransaction(market, wallet, 10_000_000n, v2.minOutWithSlippage(buy.tokenOut, slippageBps));
+// The program checks min_cash_out on what the seller receives: use `received`, not `payout`.
+const sellTx = await sdk.buildSellTransaction(market, wallet, 1_000_000n, v2.minOutWithSlippage(sell.received, slippageBps));
 // sign and send with your wallet adapter
 ```
 
@@ -130,7 +137,27 @@ Trading on the program depends on `market.launchPhase`:
 |---|---|---|
 | `0` bonding | the curve is selling | yes |
 | `1` graduating | the sale cap is filled and the migration is pending | the builders throw |
-| `2` graduated | the token trades on its Raydium pool, at `v2.launchPoolPda(market.address)` | the builders throw with the pool address |
+| `2` graduated | the token trades on its Raydium pool, at `v2.launchPoolPda(market.address)` | the builders throw with the pool address; use `getRaydiumPool` / `quoteRaydiumSwap` / `buildRaydiumSwapTransaction` |
+
+#### Collateral with a transfer fee (Token-2022)
+
+A launch market may use a Token-2022 collateral with the TransferFee extension (classic curve markets cannot: the program refuses such a mint). Token-2022 withholds the fee at the destination of each transfer, so the SDK quotes exactly what the program does:
+
+- **Buy**: the vault leg (`cashUsed` less the creator and team legs) arrives less its fee. The curve is quoted on `net = cashIn − fees − transferFee(vault leg)`, and `buy.transferFee` is that fee. A buy that fills the sale cap grosses the cap's cost up through the inverse fee: `buy.cashUsed` is the smallest cash whose net covers it, as the program computes it. The floor check (`LawOneViolated`) uses what the vault actually receives.
+- **Sell**: `sell.payout` leaves the vault and `sell.received = payout − transferFee(payout)` reaches the wallet. The program checks `minCashOut` against `received`.
+- **Raydium, after graduation**: on a buy the pool runs on `amountIn − transferFee(amountIn)`; on a sell the wallet receives `out − transferFee(out)`. `quote.amountOut` is what the wallet receives in both directions, and CP-Swap checks `minimumAmountOut` against it.
+
+`getMarket` reads the fee from the collateral mint it already fetches (`market.transferFeeConfig`, and `market.transferFee`, the fee for the current epoch). The current epoch is read (one `getEpochInfo`, cached 60 s) only while the mint has a newer fee scheduled for a later epoch. Without a fee extension on the mint, `transferFee` is `v2.NO_TRANSFER_FEE`; with an extension set to 0 bps it is a real quoter that always charges 0. Either way every quote is the same as before; use `v2.chargesTransferFee(market.transferFee)` to test whether a fee applies, not an identity check against `NO_TRANSFER_FEE`. When you build markets yourself, pass `transferFee: v2.transferFeeQuoter(config, epoch)` with them. The fee maths is also exported as plain functions: `v2.parseTransferFeeConfig`, `v2.transferFeeAt`, `v2.inverseTransferFeeAt` and `v2.epochTransferFee`.
+
+```typescript
+const pool = await sdk.getRaydiumPool(market);          // graduated launch market (or a pool address)
+const q = sdk.quoteRaydiumSwap(pool, "sell", 1_000_000_000n);
+q.amountOut;    // collateral the wallet receives, after the pool fees and the transfer fee
+q.transferFee;  // fee on the input (buy) or the output (sell); 0 without one
+const tx = await sdk.buildRaydiumSwapTransaction(pool, wallet, "sell", 1_000_000_000n, v2.minOutWithSlippage(q.amountOut, 100));
+```
+
+The fee for an epoch is the mint's newer fee once that epoch is reached, else the older one, and equals `min(ceil(amount × bps / 10000), maximumFee)`. The fee collected stays withheld in the receiving accounts. Only the mint's withdraw authority can collect it, not Rise.
 
 Deposit, borrow and leverage don't exist on launch markets, so those builders throw. Creators claim their fees with `buildClaimCreatorFeesTransaction`, as on any market.
 

@@ -31,6 +31,21 @@ import { quoteBuy, quoteSell, spotPrice, spotPriceNumber } from "./quote";
 import { TOKEN_2022_PROGRAM_ID } from "@solana/spl-token";
 import { isLaunchMarket } from "./launch";
 import {
+  CollateralTransferFee,
+  NO_TRANSFER_FEE,
+  TransferFeeConfig,
+  parseTransferFeeConfig,
+  transferFeeNeedsEpoch,
+  transferFeeQuoter,
+} from "./transfer-fee";
+import {
+  RaydiumPool,
+  RaydiumDirection,
+  fetchRaydiumPool,
+  quoteRaydiumSwap,
+  buildRaydiumSwapIxs,
+} from "./raydium-swap";
+import {
   buildBuy,
   buildSell,
   buildDeposit,
@@ -50,8 +65,12 @@ export * from "./deserialize";
 export * from "./math";
 export * from "./launch";
 export * from "./raydium";
+export * from "./raydium-swap";
+export * from "./transfer-fee";
 export {
   QuotableMarket,
+  MarketSellQuote,
+  minOutWithSlippage,
   collateralDecimalsOf,
   curveStateFromMarket,
   spotPrice,
@@ -88,7 +107,22 @@ export interface MarketV2 extends RiseProMarketAccount {
    *  (e.g. a tokenized stock during a corporate action): every transfer
    *  reverts, so quotes throw `CollateralPaused`. Always false on SPL Token. */
   collateralPaused: boolean;
+  /** The collateral's Token-2022 TransferFeeConfig, or null (wSOL, SPL Token,
+   *  no extension). Only launch markets can be on a fee collateral. */
+  transferFeeConfig: TransferFeeConfig | null;
+  /** That fee at the current epoch, used by `quoteBuy` / `quoteSell`
+   *  (`NO_TRANSFER_FEE` without one). A fee the issuer schedules for a later
+   *  epoch is picked up by the next `getMarket` once it is in force. */
+  transferFee: CollateralTransferFee;
   version: 2;
+}
+
+/** A Raydium CP-Swap pool plus its collateral's transfer fee at the current
+ *  epoch, as `RiseProSDK.getRaydiumPool` returns it. */
+export interface RaydiumPoolV2 extends RaydiumPool {
+  mainTransferFee: CollateralTransferFee;
+  /** The launch token of the pool. */
+  mintToken: PublicKey;
 }
 
 /** A collateral's CollateralConfig plus the launch tiers it offers. */
@@ -127,6 +161,11 @@ export class RiseProSDK {
   readonly connection: Connection;
   private readonly cuLimit: number;
   private readonly cuPrice: number;
+  /** Current epoch cache (60 s), read only while a collateral's newer
+   *  transfer fee is not yet in force. */
+  private epochHit: { at: number; epoch: bigint } | null = null;
+  /** Highest epoch seen (epochs only go up). */
+  private epochFloor = 0n;
 
   constructor(cfg: RiseProSDKConfig = {}) {
     if (cfg.connection) this.connection = cfg.connection;
@@ -141,7 +180,9 @@ export class RiseProSDK {
    *  One getAccountInfo when given the market address; two when given a mint
    *  that is not a market (PDA derivation is free). Launch markets and
    *  Token-2022 collaterals add one getMultipleAccountsInfo (collateral mint,
-   *  plus the vault on a launch market). */
+   *  plus the vault on a launch market). A Token-2022 collateral with a
+   *  transfer fee scheduled for a later epoch adds one getEpochInfo (cached
+   *  60 s); none once the newer fee is in force. */
   async getMarket(mintOrMarket: PublicKey): Promise<MarketV2> {
     // Try as market address first.
     let address = mintOrMarket;
@@ -166,14 +207,17 @@ export class RiseProSDK {
     let vaultBalance: bigint | undefined;
     let collateralDecimals = decoded.tokenDecimals;
     let collateralPaused = false;
+    let transferFeeConfig: TransferFeeConfig | null = null;
     if (launch || is2022) {
       const keys = launch ? [mintMainPk, vaultPda(address)] : [mintMainPk];
       const [mint, vault] = await this.connection.getMultipleAccountsInfo(keys);
       if (!mint) throw new Error(`RiseProSDK: collateral mint ${decoded.mintMain} not found`);
       collateralDecimals = mint.data[44];
       collateralPaused = is2022 && mintPaused(mint.data);
+      if (is2022) transferFeeConfig = parseTransferFeeConfig(mintMainPk, mint);
       if (launch) vaultBalance = vault ? vault.data.readBigUInt64LE(64) : 0n;
     }
+    const transferFee = await this.transferFeeAt(transferFeeConfig);
     return {
       ...decoded,
       address,
@@ -183,8 +227,52 @@ export class RiseProSDK {
       vaultBalance,
       collateralDecimals,
       collateralPaused,
+      transferFeeConfig,
+      transferFee,
       version: 2,
     };
+  }
+
+  /** The cluster's current epoch, cached 60 s. */
+  async currentEpoch(): Promise<bigint> {
+    if (this.epochHit && Date.now() - this.epochHit.at < 60_000) return this.epochHit.epoch;
+    const info = await this.connection.getEpochInfo("confirmed");
+    this.epochHit = { at: Date.now(), epoch: BigInt(info.epoch) };
+    if (this.epochHit.epoch > this.epochFloor) this.epochFloor = this.epochHit.epoch;
+    return this.epochHit.epoch;
+  }
+
+  /** A TransferFeeConfig frozen at the epoch a transfer made now lands in.
+   *  No RPC call when the older and newer fees are equal or the newer one is
+   *  known to be in force (it then stays in force); otherwise the current
+   *  epoch (cached 60 s). NO_TRANSFER_FEE for null. */
+  async transferFeeAt(cfg: TransferFeeConfig | null): Promise<CollateralTransferFee> {
+    if (!cfg) return NO_TRANSFER_FEE;
+    if (!transferFeeNeedsEpoch(cfg, this.epochFloor)) {
+      const n = cfg.newerTransferFee.epoch;
+      return transferFeeQuoter(cfg, this.epochFloor > n ? this.epochFloor : n);
+    }
+    return transferFeeQuoter(cfg, await this.currentEpoch());
+  }
+
+  /** The Raydium CP-Swap pool of a graduated launch market (given the market,
+   *  or the pool address and optionally its launch token), with its
+   *  collateral's transfer fee. Two round trips (+ getEpochInfo while a
+   *  scheduled fee is not yet in force). */
+  async getRaydiumPool(marketOrPool: MarketV2 | PublicKey, mintToken?: PublicKey): Promise<RaydiumPoolV2> {
+    const isMarket = !(marketOrPool instanceof PublicKey);
+    const address = isMarket ? launchPoolPda((marketOrPool as MarketV2).address) : (marketOrPool as PublicKey);
+    const token = isMarket ? (marketOrPool as MarketV2).mintTokenPk : mintToken;
+    const pool = await fetchRaydiumPool(this.connection, address, token);
+    const mainTransferFee = await this.transferFeeAt(pool.mainTransferFeeConfig);
+    return { ...pool, mainTransferFee, mintToken: pool.tokenIsZero ? pool.token0Mint : pool.token1Mint };
+  }
+
+  /** Quote a `swap_base_input` on a graduated launch market's pool: `buy` =
+   *  collateral in, `sell` = launch token in. `amountOut` is what the trader
+   *  receives (after the collateral's transfer fee). */
+  quoteRaydiumSwap(pool: RaydiumPoolV2, direction: RaydiumDirection, amountIn: Amount) {
+    return quoteRaydiumSwap(pool, direction, toBig(amountIn), pool.mainTransferFee);
   }
 
   /** The CollateralConfig of a collateral mint (decimals, min trade, launch
@@ -260,6 +348,7 @@ export class RiseProSDK {
     if (isLaunchMarket(market)) throw new Error(`RiseProSDK: ${what} is not available on launch markets`);
   }
 
+  /** `minTokenOut`: e.g. `minOutWithSlippage(quote.tokenOut, bps)`. */
   async buildBuyTransaction(
     market: MarketV2,
     wallet: PublicKey,
@@ -282,6 +371,9 @@ export class RiseProSDK {
     return this.compile(wallet, ixs);
   }
 
+  /** `minCashOut` is checked on what the seller receives, after a launch
+   *  collateral's transfer fee: pass `minOutWithSlippage(quote.received, bps)`,
+   *  not a value derived from `quote.payout`. */
   async buildSellTransaction(
     market: MarketV2,
     wallet: PublicKey,
@@ -301,6 +393,27 @@ export class RiseProSDK {
       wallet, market.address, market.mintTokenPk, market.mintMainPk,
       toBig(tokenIn).toString(), toBig(minCashOut).toString(), market.tokenProgramMainPk,
     );
+    return this.compile(wallet, ixs);
+  }
+
+  /** A Raydium CP-Swap `swap_base_input` on a graduated launch market's pool.
+   *  `minimumAmountOut` is checked on what the trader receives: pass
+   *  `minOutWithSlippage(quote.amountOut, bps)`. */
+  async buildRaydiumSwapTransaction(
+    pool: RaydiumPoolV2,
+    wallet: PublicKey,
+    direction: RaydiumDirection,
+    amountIn: Amount,
+    minimumAmountOut: Amount = 0n,
+  ): Promise<VersionedTransaction> {
+    const { ixs } = buildRaydiumSwapIxs({
+      user: wallet,
+      pool,
+      mintToken: pool.mintToken,
+      direction,
+      amountIn: toBig(amountIn),
+      minimumAmountOut: toBig(minimumAmountOut),
+    });
     return this.compile(wallet, ixs);
   }
 
